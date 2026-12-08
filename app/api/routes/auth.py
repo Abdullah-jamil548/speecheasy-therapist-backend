@@ -16,6 +16,7 @@ from app.schemas.auth import (
     ResetPasswordRequest,
     TokenResponse,
     VerifyEmailRequest,
+    validate_gmail,
 )
 from app.core.security import (
     create_access_token,
@@ -188,6 +189,12 @@ def google_login(body: GoogleLoginRequest) -> TokenResponse:
             if updated:
                 doctor = updated[0]
     else:
+        # Only new accounts must be Gmail; older non-Gmail accounts can still sign in.
+        try:
+            validate_gmail(email)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Only Gmail accounts can sign in.") from exc
+
         doctor_id = new_doctor_id()
         doctor_code = _generate_doctor_code()
         for _ in range(5):
@@ -216,7 +223,8 @@ def google_login(body: GoogleLoginRequest) -> TokenResponse:
             created = db.insert("therapists", row)
             doctor = created[0]
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not create account: {exc}") from exc
+            log.exception("GOOGLE REGISTER FAILED | %s", email)
+            raise HTTPException(status_code=400, detail="Could not create account. Please try again.") from exc
 
     token = create_access_token(doctor_id=doctor["id"], email=doctor["email"])
     log.info(
@@ -265,7 +273,8 @@ def register(body: RegisterRequest) -> MessageResponse:
     try:
         db.insert("therapists", row)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Could not create account: {exc}") from exc
+        log.exception("REGISTER FAILED | %s", email)
+        raise HTTPException(status_code=400, detail="Could not create account. Please try again.") from exc
 
     token, code = _issue_email_challenge(db, doctor_id=doctor_id, purpose="verify_email", hours=24)
     try:
@@ -276,9 +285,10 @@ def register(body: RegisterRequest) -> MessageResponse:
             code=code or "",
         )
     except Exception as exc:
+        log.exception("REGISTER | verification email failed | %s", email)
         raise HTTPException(
             status_code=500,
-            detail=f"Account created but email failed. Configure SMTP. ({exc})",
+            detail="Account created, but the verification email could not be sent. Use 'Resend verification' to try again.",
         ) from exc
 
     log.info(
@@ -402,7 +412,8 @@ def forgot_password(body: ForgotPasswordRequest) -> MessageResponse:
             doctor_name=doctor.get("full_name") or "",
         )
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Could not send email: {exc}") from exc
+        log.exception("FORGOT PASSWORD | email failed | %s", email)
+        raise HTTPException(status_code=500, detail="Could not send the email. Please try again later.") from exc
     log.info("FORGOT PASSWORD | reset email sent | %s | %s", doctor.get("full_name"), email)
     return MessageResponse(message="If that email exists, a reset link was sent.")
 

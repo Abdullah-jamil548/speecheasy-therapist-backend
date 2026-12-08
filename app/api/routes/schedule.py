@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.schemas.auth import AppointmentRespond, AvailabilityUpsert
-from app.core.security import get_current_doctor
+from app.core.security import get_approved_doctor
 from app.repositories.supabase_client import get_db
 from app.core.logging import get_logger
 
@@ -28,7 +29,7 @@ def _to_db_time(hhmm: str) -> str:
 
 
 @router.get("/availability")
-def list_availability(doctor: dict[str, Any] = Depends(get_current_doctor)) -> list[dict[str, Any]]:
+def list_availability(doctor: dict[str, Any] = Depends(get_approved_doctor)) -> list[dict[str, Any]]:
     db = get_db()
     return db.select("availability", filters={"doctor_id": f"eq.{doctor['id']}"})
 
@@ -36,12 +37,12 @@ def list_availability(doctor: dict[str, Any] = Depends(get_current_doctor)) -> l
 @router.post("/availability")
 def upsert_availability(
     body: AvailabilityUpsert,
-    doctor: dict[str, Any] = Depends(get_current_doctor),
+    doctor: dict[str, Any] = Depends(get_approved_doctor),
 ) -> dict[str, Any]:
     db = get_db()
     payload = {
         "doctor_id": doctor["id"],
-        "day": body.day.strip(),
+        "day": body.day,
         "start_time": _to_db_time(body.start_time),
         "end_time": _to_db_time(body.end_time),
         "is_active": body.is_active,
@@ -57,7 +58,7 @@ def upsert_availability(
 
     existing = db.select(
         "availability",
-        filters={"doctor_id": f"eq.{doctor['id']}", "day": f"eq.{body.day.strip()}"},
+        filters={"doctor_id": f"eq.{doctor['id']}", "day": f"eq.{body.day}"},
         limit=1,
     )
     if existing:
@@ -84,7 +85,7 @@ def upsert_availability(
 
 
 @router.get("/appointments")
-def list_appointments(doctor: dict[str, Any] = Depends(get_current_doctor)) -> list[dict[str, Any]]:
+def list_appointments(doctor: dict[str, Any] = Depends(get_approved_doctor)) -> list[dict[str, Any]]:
     db = get_db()
     return db.select(
         "appointments",
@@ -93,11 +94,51 @@ def list_appointments(doctor: dict[str, Any] = Depends(get_current_doctor)) -> l
     )
 
 
+_CONFLICT_MESSAGES = {
+    "pending": "This appointment is still pending.",
+    "confirmed": "This appointment was already confirmed.",
+    "cancelled": "This appointment was already cancelled.",
+    "declined": "This appointment was already declined.",
+    "completed": "This appointment is already completed.",
+}
+
+
+def _status_conflict_message(current: str) -> str:
+    return _CONFLICT_MESSAGES.get(current, f"This appointment can't be changed (status: {current}).")
+
+
+def _set_cancelled_by(db: Any, appointment_id: str, who: str) -> None:
+    """Notes who cancelled ('therapist' / 'unlink'), so the parent app's
+    "too many cancellations" limit counts only the parent's own. The column
+    exists only after sql/003 is run; until then this is skipped."""
+    try:
+        db.update("appointments", {"id": f"eq.{appointment_id}"}, {"cancelled_by": who})
+    except Exception:
+        pass
+
+
+def cancel_future_appointments(db: Any, doctor_id: str, patient_uid: str) -> int:
+    """When a therapist link ends, the pair's upcoming sessions are cancelled."""
+    today = (datetime.now(timezone.utc) + timedelta(hours=5)).date().isoformat()  # Pakistan date
+    count = 0
+    for appt in db.select(
+        "appointments",
+        filters={"doctor_id": f"eq.{doctor_id}", "patient_uid": f"eq.{patient_uid}"},
+    ):
+        status = str(appt.get("status") or "").lower()
+        if status in ("pending", "confirmed") and str(appt.get("appointment_date") or "") >= today:
+            db.update("appointments", {"id": f"eq.{appt['id']}"}, {"status": "cancelled"})
+            _set_cancelled_by(db, str(appt["id"]), "unlink")
+            count += 1
+    return count
+
+
 def _patch_appointment_status(
     *,
     appointment_id: str,
     doctor: dict[str, Any],
     new_status: str,
+    allowed_from: tuple[str, ...],
 ) -> dict[str, Any]:
     db = get_db()
     rows = db.select(
@@ -107,6 +148,9 @@ def _patch_appointment_status(
     )
     if not rows:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    current = str(rows[0].get("status") or "pending").lower()
+    if current not in allowed_from:
+        raise HTTPException(status_code=409, detail=_status_conflict_message(current))
     try:
         updated = db.update(
             "appointments",
@@ -129,7 +173,9 @@ def _patch_appointment_status(
                     "Add an updated_at column on appointments in Supabase, then try again."
                 ),
             ) from exc
-        raise HTTPException(status_code=500, detail=msg) from exc
+        raise HTTPException(status_code=500, detail="Could not update the appointment. Please try again.") from exc
+    if new_status == "cancelled":
+        _set_cancelled_by(db, appointment_id, "therapist")
     return updated[0] if updated else {**rows[0], "status": new_status}
 
 
@@ -137,7 +183,7 @@ def _patch_appointment_status(
 def respond_appointment(
     appointment_id: str,
     body: AppointmentRespond,
-    doctor: dict[str, Any] = Depends(get_current_doctor),
+    doctor: dict[str, Any] = Depends(get_approved_doctor),
 ) -> dict[str, Any]:
     # Schema allows: pending | confirmed | cancelled | completed (no declined)
     new_status = "confirmed" if body.confirm else "cancelled"
@@ -145,6 +191,7 @@ def respond_appointment(
         appointment_id=appointment_id,
         doctor=doctor,
         new_status=new_status,
+        allowed_from=("pending",),
     )
     log.info(
         "APPOINTMENT %s | by %s | id=%s",
@@ -158,12 +205,13 @@ def respond_appointment(
 @router.post("/appointments/{appointment_id}/cancel")
 def cancel_appointment(
     appointment_id: str,
-    doctor: dict[str, Any] = Depends(get_current_doctor),
+    doctor: dict[str, Any] = Depends(get_approved_doctor),
 ) -> dict[str, Any]:
     result = _patch_appointment_status(
         appointment_id=appointment_id,
         doctor=doctor,
         new_status="cancelled",
+        allowed_from=("pending", "confirmed"),
     )
     log.info("APPOINTMENT CANCELLED | by %s | id=%s", _who(doctor), appointment_id)
     return result

@@ -143,9 +143,10 @@ def _delete_doctor_account(doctor: dict[str, Any]) -> dict[str, str]:
     try:
         db.delete("therapists", {"id": f"eq.{doctor_id}"})
     except Exception as exc:
+        log.exception("DELETE ACCOUNT FAILED | id=%s", doctor_id)
         raise HTTPException(
             status_code=400,
-            detail=f"Could not delete account: {exc}",
+            detail="Could not delete the account. Please try again or contact support.",
         ) from exc
 
     # Confirm gone

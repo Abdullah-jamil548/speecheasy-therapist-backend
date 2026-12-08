@@ -90,6 +90,18 @@ def get_current_doctor(doctor_id: str = Depends(get_current_doctor_id)) -> dict[
     return rows[0]
 
 
+def get_approved_doctor(doctor: dict[str, Any] = Depends(get_current_doctor)) -> dict[str, Any]:
+    """Only an approved therapist may see or change patients, requests and
+    appointments. A pending, rejected or suspended account (even with a login
+    that has not expired yet) is refused here, not only in the app."""
+    if str(doctor.get("status") or "").strip().lower() != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your therapist account is not approved.",
+        )
+    return doctor
+
+
 def public_therapist(row: dict[str, Any]) -> dict[str, Any]:
     """Strip secrets before returning to clients."""
     data = dict(row)

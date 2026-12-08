@@ -5,9 +5,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.schemas.auth import PatientCreate, PatientUpdate, RequestRespond
-from app.core.security import get_current_doctor
+from app.core.security import get_approved_doctor
 from app.repositories.supabase_client import get_db
 from app.core.logging import get_logger
+from app.api.routes.schedule import cancel_future_appointments
 from app.services.email_service import send_simple_notice
 
 router = APIRouter(tags=["patients"])
@@ -19,7 +20,7 @@ def _who(doctor: dict[str, Any]) -> str:
 
 
 @router.get("/patients")
-def list_patients(doctor: dict[str, Any] = Depends(get_current_doctor)) -> list[dict[str, Any]]:
+def list_patients(doctor: dict[str, Any] = Depends(get_approved_doctor)) -> list[dict[str, Any]]:
     db = get_db()
     return db.select(
         "patients",
@@ -31,7 +32,7 @@ def list_patients(doctor: dict[str, Any] = Depends(get_current_doctor)) -> list[
 @router.post("/patients")
 def create_patient(
     body: PatientCreate,
-    doctor: dict[str, Any] = Depends(get_current_doctor),
+    doctor: dict[str, Any] = Depends(get_approved_doctor),
 ) -> dict[str, Any]:
     db = get_db()
     payload: dict[str, Any] = {
@@ -54,14 +55,15 @@ def create_patient(
         log.info("CREATE PATIENT | by %s | patient=%s", _who(doctor), body.name.strip())
         return rows[0]
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Could not create patient: {exc}") from exc
+        log.exception("CREATE PATIENT FAILED | by %s", _who(doctor))
+        raise HTTPException(status_code=400, detail="Could not add the patient. Please try again.") from exc
 
 
 @router.patch("/patients/{patient_id}")
 def update_patient(
     patient_id: str,
     body: PatientUpdate,
-    doctor: dict[str, Any] = Depends(get_current_doctor),
+    doctor: dict[str, Any] = Depends(get_approved_doctor),
 ) -> dict[str, Any]:
     patch = body.model_dump(exclude_unset=True)
     if not patch:
@@ -95,7 +97,8 @@ def _cancel_request(db: Any, doctor_id: str, request_id: str) -> None:
                     "Update the patient_requests status check in Supabase to allow 'cancelled', then remove again."
                 ),
             ) from exc
-        raise HTTPException(status_code=400, detail=f"Could not end the link: {exc}") from exc
+        log.exception("END LINK FAILED | doctor=%s | request=%s", doctor_id, request_id)
+        raise HTTPException(status_code=400, detail="Could not end the link. Please try again.") from exc
 
 
 def _accepted_requests_for_patient(db: Any, doctor_id: str, patient: dict[str, Any]) -> list[dict[str, Any]]:
@@ -173,7 +176,7 @@ def _former_patient(req: dict[str, Any], appointments: list[dict[str, Any]]) -> 
 
 
 @router.get("/patients/former")
-def list_former_patients(doctor: dict[str, Any] = Depends(get_current_doctor)) -> list[dict[str, Any]]:
+def list_former_patients(doctor: dict[str, Any] = Depends(get_approved_doctor)) -> list[dict[str, Any]]:
     db = get_db()
     requests = db.select(
         "patient_requests",
@@ -191,7 +194,7 @@ def list_former_patients(doctor: dict[str, Any] = Depends(get_current_doctor)) -
 @router.delete("/patients/{patient_id}")
 def delete_patient(
     patient_id: str,
-    doctor: dict[str, Any] = Depends(get_current_doctor),
+    doctor: dict[str, Any] = Depends(get_approved_doctor),
 ) -> dict[str, str]:
     db = get_db()
     rows = db.select(
@@ -210,6 +213,9 @@ def delete_patient(
     # Keep the patients row only when there is appointment/history value via uid;
     # otherwise delete. Former list is driven by cancelled patient_requests.
     db.delete("patients", filters)
+    uid = str(patient.get("patient_uid") or "").strip()
+    if uid:
+        cancel_future_appointments(db, doctor["id"], uid)
 
     log.info(
         "END PATIENT LINK | by %s | id=%s | requests_cancelled=%s | moved_to=previous",
@@ -240,7 +246,7 @@ def _patient_owned_by_doctor(
 @router.get("/patients/{patient_id}/progress")
 def get_patient_progress(
     patient_id: str,
-    doctor: dict[str, Any] = Depends(get_current_doctor),
+    doctor: dict[str, Any] = Depends(get_approved_doctor),
     limit: int = 200,
 ) -> dict[str, Any]:
     """
@@ -347,7 +353,7 @@ def get_patient_progress(
 
 
 @router.get("/requests")
-def list_requests(doctor: dict[str, Any] = Depends(get_current_doctor)) -> list[dict[str, Any]]:
+def list_requests(doctor: dict[str, Any] = Depends(get_approved_doctor)) -> list[dict[str, Any]]:
     db = get_db()
     return db.select(
         "patient_requests",
@@ -360,7 +366,7 @@ def list_requests(doctor: dict[str, Any] = Depends(get_current_doctor)) -> list[
 def respond_request(
     request_id: str,
     body: RequestRespond,
-    doctor: dict[str, Any] = Depends(get_current_doctor),
+    doctor: dict[str, Any] = Depends(get_approved_doctor),
 ) -> dict[str, Any]:
     db = get_db()
     rows = db.select(
@@ -375,29 +381,42 @@ def respond_request(
         raise HTTPException(status_code=400, detail="Request already handled")
 
     if body.accept:
-        patient = create_patient(
-            PatientCreate(
-                name=req.get("patient_name") or "Patient",
-                age=req.get("age"),
-                condition=req.get("condition"),
-                phone=req.get("phone"),
-                parent_email=req.get("parent_email"),
-            ),
-            doctor,
-        )
         request_uid = str(req.get("patient_uid") or "").strip()
-        if request_uid and patient.get("id"):
-            db.update(
-                "patients",
-                {"id": f"eq.{patient['id']}", "doctor_id": f"eq.{doctor['id']}"},
-                {"patient_uid": request_uid},
-            )
-            patient["patient_uid"] = request_uid
+        # A child has one therapist at a time (the parent app shows only one).
+        if request_uid and db.select(
+            "patients", filters={"patient_uid": f"eq.{request_uid}"}, limit=1
+        ):
+            raise HTTPException(status_code=409, detail="This child is already linked to a therapist.")
+        payload: dict[str, Any] = {
+            "doctor_id": doctor["id"],
+            "name": (req.get("patient_name") or "Patient").strip() or "Patient",
+        }
+        for key in ("age", "condition", "phone", "parent_email"):
+            if req.get(key) not in (None, ""):
+                payload[key] = req.get(key)
+        if request_uid:
+            # Linked in the same write, so a failure can't leave a half-linked row.
+            payload["patient_uid"] = request_uid
+        try:
+            patient = db.insert("patients", payload)[0]
+        except Exception as exc:
+            log.exception("ACCEPT REQUEST FAILED | by %s | request=%s", _who(doctor), request_id)
+            raise HTTPException(status_code=400, detail="Could not accept the request. Please try again.") from exc
         db.update(
             "patient_requests",
             {"id": f"eq.{request_id}"},
             {"status": "accepted"},
         )
+        # The parent's other open requests (to other therapists) are closed.
+        if request_uid:
+            for other in db.select(
+                "patient_requests",
+                filters={"patient_uid": f"eq.{request_uid}", "status": "eq.pending"},
+            ):
+                try:
+                    db.update("patient_requests", {"id": f"eq.{other['id']}"}, {"status": "declined"})
+                except Exception:
+                    log.warning("Could not close other request %s", other.get("id"))
         email = (req.get("parent_email") or "").strip()
         if email:
             try:

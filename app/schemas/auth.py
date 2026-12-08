@@ -3,10 +3,25 @@ from __future__ import annotations
 from typing import Any, Optional
 import re
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 
 _DIGITS = re.compile(r"\d")
+_GMAIL_USER = re.compile(r"^[a-z0-9](?:[a-z0-9.]*[a-z0-9])?$")
+
+
+def validate_gmail(value: str) -> str:
+    """A complete Gmail address (Gmail's own username rules: 6-30 letters,
+    numbers or dots, no dot at the start/end, no two dots in a row)."""
+    email = (value or "").strip().lower()
+    user, sep, domain = email.rpartition("@")
+    if not sep or domain != "gmail.com":
+        raise ValueError("Only Gmail is allowed. The email must end with @gmail.com")
+    if not 6 <= len(user) <= 30:
+        raise ValueError("The part before @gmail.com must be 6 to 30 characters.")
+    if not _GMAIL_USER.match(user) or ".." in user:
+        raise ValueError("Use only letters, numbers and dots before @gmail.com.")
+    return email
 
 
 def _validate_languages(value: str | None) -> str | None:
@@ -32,6 +47,11 @@ class RegisterRequest(BaseModel):
     years_of_experience: int = Field(default=0, ge=0, le=50)
     languages_spoken: str = ""
     consultation_fee: float = Field(default=0, ge=0)
+
+    @field_validator("email")
+    @classmethod
+    def email_must_be_gmail(cls, value: str) -> str:
+        return validate_gmail(value)
 
     @field_validator("languages_spoken")
     @classmethod
@@ -118,12 +138,43 @@ class RequestRespond(BaseModel):
     accept: bool
 
 
+_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)(:[0-5]\d)?$")
+
+
 class AvailabilityUpsert(BaseModel):
     day: str
-    start_time: str  # HH:MM
+    start_time: str  # HH:MM (24 hour)
     end_time: str
     is_active: bool = True
     id: Optional[str] = None
+
+    @field_validator("day")
+    @classmethod
+    def day_name(cls, value: str) -> str:
+        # Stored exactly as "Monday".."Sunday": the parent app looks slots up
+        # by that name, so "monday" or "Mon" would hide every slot.
+        text = (value or "").strip().lower()
+        for day in _DAYS:
+            if text in (day.lower(), day[:3].lower()):
+                return day
+        raise ValueError("Day must be Monday to Sunday.")
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def time_hhmm(cls, value: str) -> str:
+        if not _HHMM.match((value or "").strip()):
+            raise ValueError("Time must be HH:MM in 24-hour format, e.g. 09:00 or 17:30.")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def start_before_end(self) -> "AvailabilityUpsert":
+        def minutes(t: str) -> int:
+            h, m = t.split(":")[:2]
+            return int(h) * 60 + int(m)
+        if minutes(self.start_time) >= minutes(self.end_time):
+            raise ValueError("Start time must be before end time.")
+        return self
 
 
 class AppointmentRespond(BaseModel):
