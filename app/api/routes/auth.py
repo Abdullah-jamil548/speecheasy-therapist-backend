@@ -7,6 +7,7 @@ from html import escape
 from fastapi import APIRouter, Form, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
+from app.core.field_rules import check_password
 from app.schemas.auth import (
     ForgotPasswordRequest,
     GoogleLoginRequest,
@@ -482,12 +483,12 @@ def _reset_page_html(
           <label class="field">
             <span>New password</span>
             <span class="help">Use at least 6 characters</span>
-            <input type="password" name="new_password" id="new_password" minlength="6" required
+            <input type="password" name="new_password" id="new_password" minlength="8" required
               placeholder="Enter new password" />
           </label>
           <label class="field">
             <span>Confirm password</span>
-            <input type="password" name="confirm_password" id="confirm_password" minlength="6" required
+            <input type="password" name="confirm_password" id="confirm_password" minlength="8" required
               placeholder="Re-enter new password" />
           </label>
           <label class="check">
@@ -544,9 +545,11 @@ def reset_password_page_post(
     confirm_password: str = Form(...),
 ) -> HTMLResponse:
     token = (token or "").strip()
-    if len(new_password) < 6:
+    try:
+        check_password(new_password)
+    except ValueError as exc:
         return HTMLResponse(
-            _reset_page_html(token=token, error="Password must be at least 6 characters."),
+            _reset_page_html(token=token, error=str(exc)),
             status_code=400,
         )
     if new_password != confirm_password:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import httpx
@@ -22,8 +23,19 @@ class SupabaseRest:
             "Prefer": "return=representation",
         }
 
-    def _client(self) -> httpx.Client:
-        return httpx.Client(base_url=self.base, headers=self.headers, timeout=30.0)
+        # One shared client keeps connections to Supabase open (keep-alive),
+        # so each query skips a fresh TCP + TLS handshake (~100-300 ms).
+        self._http = httpx.Client(
+            base_url=self.base,
+            headers=self.headers,
+            timeout=30.0,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+
+    def _client(self) -> contextlib.nullcontext[httpx.Client]:
+        # Callers use `with self._client() as client:`; keep the shared
+        # client open instead of closing it after every query.
+        return contextlib.nullcontext(self._http)
 
     def select(
         self,
