@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 from typing import Any
 
 import httpx
@@ -32,10 +31,20 @@ class SupabaseRest:
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
 
-    def _client(self) -> contextlib.nullcontext[httpx.Client]:
-        # Callers use `with self._client() as client:`; keep the shared
-        # client open instead of closing it after every query.
-        return contextlib.nullcontext(self._http)
+    def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """Send once; if a kept-alive connection turned out to be dead (the
+        serverless function was frozen and resumed), retry one time on a
+        fresh connection. Reads retry on any network error; writes only when
+        the request surely never reached Supabase."""
+        retry_on: tuple[type[Exception], ...] = (
+            (httpx.TransportError,)
+            if method == "GET"
+            else (httpx.ConnectError, httpx.RemoteProtocolError)
+        )
+        try:
+            return self._http.request(method, url, **kwargs)
+        except retry_on:
+            return self._http.request(method, url, **kwargs)
 
     def select(
         self,
@@ -57,32 +66,28 @@ class SupabaseRest:
         headers = dict(self.headers)
         if single:
             headers["Accept"] = "application/vnd.pgrst.object+json"
-        with self._client() as client:
-            res = client.get(f"/{table}", params=params, headers=headers)
-            res.raise_for_status()
-            if res.status_code == 204 or not res.content:
-                return None if single else []
-            return res.json()
+        res = self._send("GET", f"/{table}", params=params, headers=headers)
+        res.raise_for_status()
+        if res.status_code == 204 or not res.content:
+            return None if single else []
+        return res.json()
 
     def insert(self, table: str, row: dict[str, Any] | list[dict[str, Any]]) -> Any:
-        with self._client() as client:
-            res = client.post(f"/{table}", json=row)
-            if res.is_error:
-                raise RuntimeError(res.text)
-            return res.json()
+        res = self._send("POST", f"/{table}", json=row)
+        if res.is_error:
+            raise RuntimeError(res.text)
+        return res.json()
 
     def update(self, table: str, filters: dict[str, str], patch: dict[str, Any]) -> Any:
-        with self._client() as client:
-            res = client.patch(f"/{table}", params=filters, json=patch)
-            if res.is_error:
-                raise RuntimeError(res.text)
-            return res.json()
+        res = self._send("PATCH", f"/{table}", params=filters, json=patch)
+        if res.is_error:
+            raise RuntimeError(res.text)
+        return res.json()
 
     def delete(self, table: str, filters: dict[str, str]) -> None:
-        with self._client() as client:
-            res = client.delete(f"/{table}", params=filters)
-            if res.is_error:
-                raise RuntimeError(res.text)
+        res = self._send("DELETE", f"/{table}", params=filters)
+        if res.is_error:
+            raise RuntimeError(res.text)
 
 
 _db: SupabaseRest | None = None

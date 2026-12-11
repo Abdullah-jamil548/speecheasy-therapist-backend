@@ -482,7 +482,7 @@ def _reset_page_html(
           <input type="hidden" name="token" value="{safe_token}" />
           <label class="field">
             <span>New password</span>
-            <span class="help">Use at least 6 characters</span>
+            <span class="help">8 to 64 characters, with a letter and a number</span>
             <input type="password" name="new_password" id="new_password" minlength="8" required
               placeholder="Enter new password" />
           </label>
@@ -585,10 +585,17 @@ def resend_verification(body: ForgotPasswordRequest) -> MessageResponse:
         return MessageResponse(message="Email is already verified. You can log in.")
 
     token, code = _issue_email_challenge(db, doctor_id=doctor["id"], purpose="verify_email", hours=24)
-    send_verification_email(
-        to_email=email,
-        token=token,
-        doctor_name=doctor.get("full_name") or "Doctor",
-        code=code or "",
-    )
+    try:
+        send_verification_email(
+            to_email=email,
+            token=token,
+            doctor_name=doctor.get("full_name") or "Doctor",
+            code=code or "",
+        )
+    except Exception as exc:
+        log.exception("RESEND VERIFICATION | email failed | %s", email)
+        raise HTTPException(
+            status_code=503,
+            detail="Could not send the email right now. Please try again in a minute.",
+        ) from exc
     return MessageResponse(message="If that email exists, a verification link and code were sent.")
