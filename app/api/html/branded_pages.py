@@ -9,6 +9,22 @@ def doctor_app_url() -> str:
     return get_settings().doctor_app_url.rstrip("/")
 
 
+def _portal_cta(cta_label: str) -> str:
+    """Button to the therapist web portal, only when a real public URL is set.
+
+    The therapist side is a phone app; a localhost default would open a 404
+    page on the therapist's phone, so we tell them to open the app instead.
+    """
+    url = doctor_app_url()
+    lower = url.lower()
+    if not url or "localhost" in lower or "127.0.0.1" in lower:
+        return (
+            '<p class="hint">Open the SpeakEasy Therapist app on your phone '
+            "and sign in.</p>"
+        )
+    return f'<a class="btn btn-primary" href="{escape(url, quote=True)}">{escape(cta_label)}</a>'
+
+
 def branded_shell(
     *,
     title: str,
@@ -267,22 +283,22 @@ def banner(*, kind: str, text: str) -> str:
 
 
 def success_body(*, title: str, message: str, cta_label: str = "Open Therapist Portal") -> str:
-    app = escape(doctor_app_url(), quote=True)
+    cta = _portal_cta(cta_label)
     return f"""
     <div class="success-block">
       <div class="success-icon" aria-hidden="true">✓</div>
       <h2>{escape(title)}</h2>
       <p>{escape(message)}</p>
-      <a class="btn btn-primary" href="{app}">{escape(cta_label)}</a>
+      {cta}
     </div>"""
 
 
 def error_body(*, title: str, message: str, cta_label: str = "Open Therapist Portal") -> str:
-    app = escape(doctor_app_url(), quote=True)
+    cta = _portal_cta(cta_label)
     return f"""
     <div class="status-block">
       <div class="status-icon error" aria-hidden="true">!</div>
       <h2>{escape(title)}</h2>
       <p>{escape(message)}</p>
-      <a class="btn btn-primary" href="{app}">{escape(cta_label)}</a>
+      {cta}
     </div>"""
