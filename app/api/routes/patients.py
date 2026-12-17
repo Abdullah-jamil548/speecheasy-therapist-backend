@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -179,16 +181,21 @@ def _former_patient(req: dict[str, Any], appointments: list[dict[str, Any]]) -> 
 @router.get("/patients/former")
 def list_former_patients(doctor: dict[str, Any] = Depends(get_approved_doctor)) -> list[dict[str, Any]]:
     db = get_db()
-    requests = db.select(
-        "patient_requests",
-        filters={"doctor_id": f"eq.{doctor['id']}", "status": "eq.cancelled"},
-        order="updated_at.desc",
-    )
-    appointments = db.select(
-        "appointments",
-        filters={"doctor_id": f"eq.{doctor['id']}"},
-        order="appointment_date.desc,start_time.desc",
-    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests_job = pool.submit(
+            db.select,
+            "patient_requests",
+            filters={"doctor_id": f"eq.{doctor['id']}", "status": "eq.cancelled"},
+            order="updated_at.desc",
+        )
+        appointments_job = pool.submit(
+            db.select,
+            "appointments",
+            filters={"doctor_id": f"eq.{doctor['id']}"},
+            order="appointment_date.desc,start_time.desc",
+        )
+        requests = requests_job.result()
+        appointments = appointments_job.result()
     return [_former_patient(req, appointments) for req in requests]
 
 
@@ -282,42 +289,55 @@ def get_patient_progress(
     # Cap limit defensively (PostgREST range)
     limit = max(1, min(int(limit or 200), 500))
 
-    try:
-        attempts = db.select(
-            "attempts",
-            filters={"patient_uid": f"eq.{uid}"},
-            order="attempted_at.desc",
-            limit=limit,
-        )
-    except Exception as exc:
-        log.warning("attempts read failed for %s: %s", uid, exc)
-        attempts = []
+    # The three reads don't depend on each other: run them together so the
+    # screen waits for one database round trip instead of three.
+    def read_attempts() -> list[dict[str, Any]]:
+        try:
+            return db.select(
+                "attempts",
+                filters={"patient_uid": f"eq.{uid}"},
+                order="attempted_at.desc",
+                limit=limit,
+            )
+        except Exception as exc:
+            log.warning("attempts read failed for %s: %s", uid, exc)
+            return []
+
+    def read_focus() -> dict[str, Any] | None:
+        try:
+            focus_rows = db.select(
+                "focus_sound",
+                filters={"patient_uid": f"eq.{uid}"},
+                limit=5,
+            )
+            return focus_rows[0] if focus_rows else None
+        except Exception as exc:
+            log.warning("focus_sound unavailable for %s: %s", uid, exc)
+            return None
+
+    def read_events() -> list[dict[str, Any]]:
+        try:
+            return db.select(
+                "progress_events",
+                filters={"patient_uid": f"eq.{uid}"},
+                order="earned_at.desc",
+                limit=limit,
+            )
+        except Exception as exc:
+            # Table may not exist on older DBs; attempts still work.
+            log.warning("progress_events unavailable for %s: %s", uid, exc)
+            return []
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        attempts_job = pool.submit(read_attempts)
+        focus_job = pool.submit(read_focus)
+        events_job = pool.submit(read_events)
+        attempts = attempts_job.result()
+        focus = focus_job.result()
+        events = events_job.result()
     for row in attempts:
         if not row.get("attempted_at"):
             row["attempted_at"] = row.get("created_at")
-
-    focus = None
-    try:
-        focus_rows = db.select(
-            "focus_sound",
-            filters={"patient_uid": f"eq.{uid}"},
-            limit=5,
-        )
-        focus = focus_rows[0] if focus_rows else None
-    except Exception as exc:
-        log.warning("focus_sound unavailable for %s: %s", uid, exc)
-
-    events: list[dict[str, Any]] = []
-    try:
-        events = db.select(
-            "progress_events",
-            filters={"patient_uid": f"eq.{uid}"},
-            order="earned_at.desc",
-            limit=limit,
-        )
-    except Exception as exc:
-        # Table may not exist on older DBs; attempts still work.
-        log.warning("progress_events unavailable for %s: %s", uid, exc)
 
     scored = [
         float(a["score"])
