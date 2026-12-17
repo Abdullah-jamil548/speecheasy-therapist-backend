@@ -86,3 +86,38 @@ def test_availability_endpoint_rejects_bad_time(client, db):
     headers = login_as(db, "approved")
     res = client.post("/api/availability", headers=headers, json={"day": "Monday", "start_time": "9:00 AM", "end_time": "17:00"})
     assert res.status_code == 422
+
+
+def test_accept_sends_push_to_the_parent(client, db, monkeypatch):
+    from app.api.routes import patients
+
+    sent = []
+    monkeypatch.setattr(patients, "send_to_patient", lambda uid, **kw: sent.append((uid, kw)) or True)
+    headers = login_as(db, "approved", "doc-1")
+    db.tables["patient_requests"] = [
+        {"id": "r1", "doctor_id": "doc-1", "patient_uid": "kid-1", "status": "pending", "patient_name": "Ali"},
+    ]
+    assert client.post("/api/requests/r1/respond", headers=headers, json={"accept": True}).status_code == 200
+    assert len(sent) == 1 and sent[0][0] == "kid-1"
+    assert sent[0][1]["data"]["type"] == "doctor_linked"
+
+
+def test_decline_sends_no_push(client, db, monkeypatch):
+    from app.api.routes import patients
+
+    sent = []
+    monkeypatch.setattr(patients, "send_to_patient", lambda uid, **kw: sent.append(uid) or True)
+    headers = login_as(db, "approved", "doc-1")
+    db.tables["patient_requests"] = [
+        {"id": "r1", "doctor_id": "doc-1", "patient_uid": "kid-1", "status": "pending", "patient_name": "Ali"},
+    ]
+    assert client.post("/api/requests/r1/respond", headers=headers, json={"accept": False}).status_code == 200
+    assert sent == []
+
+
+def test_push_without_firebase_config_is_skipped(monkeypatch):
+    from app.services import push_service
+
+    monkeypatch.delenv("FIREBASE_SERVICE_ACCOUNT_JSON", raising=False)
+    assert push_service.send_to_patient("kid-1", title="t", body="b") is False
+    assert push_service.patient_topic("ab:c/d") == "patient_ab_c_d"

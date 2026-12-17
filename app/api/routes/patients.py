@@ -10,6 +10,7 @@ from app.repositories.supabase_client import get_db
 from app.core.logging import get_logger
 from app.api.routes.schedule import cancel_future_appointments
 from app.services.email_service import send_simple_notice
+from app.services.push_service import send_to_patient
 
 router = APIRouter(tags=["patients"])
 log = get_logger("patients")
@@ -427,6 +428,14 @@ def respond_request(
                 )
             except Exception:
                 pass
+        if request_uid:
+            name = (doctor.get("full_name") or "").strip() or "Your therapist"
+            send_to_patient(
+                request_uid,
+                title="Therapist request accepted",
+                body=f"{name} accepted your request. You can now book sessions.",
+                data={"type": "doctor_linked", "doctor_id": str(doctor.get("id") or "")},
+            )
         log.info(
             "REQUEST ACCEPTED | by %s | request=%s | patient=%s",
             _who(doctor),
