@@ -83,3 +83,60 @@ def test_google_existing_non_gmail_account_can_still_sign_in(client, db, monkeyp
     res = client.post("/api/auth/google", json={"id_token": "x"})
     assert res.status_code == 200
     assert res.json()["access_token"]
+
+
+def _capture_push(monkeypatch):
+    from app.api.routes import schedule
+
+    sent = []
+    monkeypatch.setattr(schedule, "send_to_patient", lambda uid, **kw: sent.append((uid, kw)) or True)
+    return sent
+
+
+def _add_booked(db, status: str) -> None:
+    db.tables.setdefault("appointments", []).append({
+        "id": "appt-1", "doctor_id": "doc-1", "patient_uid": "kid-1", "patient_name": "Ali",
+        "status": status, "appointment_date": "2026-12-20", "start_time": "15:00:00",
+    })
+
+
+def test_confirm_sends_push_to_the_parent(client, db, monkeypatch):
+    sent = _capture_push(monkeypatch)
+    headers = login_as(db, "approved")
+    _add_booked(db, "pending")
+    assert client.post("/api/appointments/appt-1/respond", json={"confirm": True}, headers=headers).status_code == 200
+    assert len(sent) == 1 and sent[0][0] == "kid-1"
+    assert sent[0][1]["title"] == "Session confirmed"
+    assert "Sun 20 Dec at 3:00 PM" in sent[0][1]["body"]
+    assert sent[0][1]["data"]["type"] == "appointment"
+
+
+def test_decline_and_cancel_tell_the_parent(client, db, monkeypatch):
+    sent = _capture_push(monkeypatch)
+    headers = login_as(db, "approved")
+    _add_booked(db, "pending")
+    client.post("/api/appointments/appt-1/respond", json={"confirm": False}, headers=headers)
+    assert sent[-1][1]["title"] == "Session not confirmed"
+
+    db.tables["appointments"] = []
+    _add_booked(db, "confirmed")
+    client.post("/api/appointments/appt-1/cancel", headers=headers)
+    assert sent[-1][1]["title"] == "Session cancelled"
+    assert len(sent) == 2
+
+
+def test_refused_change_sends_no_push(client, db, monkeypatch):
+    sent = _capture_push(monkeypatch)
+    headers = login_as(db, "approved")
+    _add_booked(db, "completed")
+    assert client.post("/api/appointments/appt-1/respond", json={"confirm": True}, headers=headers).status_code == 409
+    assert sent == []
+
+
+def test_appointment_without_parent_uid_sends_no_push(client, db, monkeypatch):
+    sent = _capture_push(monkeypatch)
+    headers = login_as(db, "approved")
+    _add_appointment(db, "pending")
+    assert client.post("/api/appointments/appt-1/respond", json={"confirm": True}, headers=headers).status_code == 200
+    assert sent == []
+

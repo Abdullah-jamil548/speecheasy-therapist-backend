@@ -9,6 +9,7 @@ from app.schemas.auth import AppointmentRespond, AvailabilityUpsert
 from app.core.security import get_approved_doctor
 from app.repositories.supabase_client import get_db
 from app.core.logging import get_logger
+from app.services.push_service import send_to_patient
 
 router = APIRouter(tags=["schedule"])
 log = get_logger("schedule")
@@ -179,6 +180,49 @@ def _patch_appointment_status(
     return updated[0] if updated else {**rows[0], "status": new_status}
 
 
+def _when(appt: dict[str, Any]) -> str:
+    """'Sat 20 Dec at 3:00 PM' from the appointment's Pakistan date/time;
+    an empty string if they can't be read."""
+    try:
+        day = datetime.strptime(str(appt.get("appointment_date") or "")[:10], "%Y-%m-%d")
+        out = f"{day.strftime('%a')} {day.day} {day.strftime('%b')}"
+    except ValueError:
+        return ""
+    try:
+        hh, mm = str(appt.get("start_time") or "").split(":")[:2]
+        t = datetime(2000, 1, 1, int(hh), int(mm))
+        out += f" at {t.strftime('%I:%M %p').lstrip('0')}"
+    except (ValueError, TypeError):
+        pass
+    return out
+
+
+def _notify_parent(appt: dict[str, Any], doctor: dict[str, Any], new_status: str, *, declined: bool) -> None:
+    """Tells the parent's phone (even with the app closed) that the therapist
+    confirmed, declined or cancelled a session. Never fails the request."""
+    uid = str(appt.get("patient_uid") or "").strip()
+    if not uid:
+        return
+    name = (doctor.get("full_name") or "").strip() or "Your therapist"
+    when = _when(appt)
+    on = f" on {when}" if when else ""
+    if new_status == "confirmed":
+        title = "Session confirmed"
+        body = f"{name} confirmed your session{on}."
+    elif declined:
+        title = "Session not confirmed"
+        body = f"{name} could not take your session{on}. Please book another time."
+    else:
+        title = "Session cancelled"
+        body = f"{name} cancelled your session{on}."
+    send_to_patient(
+        uid,
+        title=title,
+        body=body,
+        data={"type": "appointment", "status": new_status, "appointment_id": str(appt.get("id") or "")},
+    )
+
+
 @router.post("/appointments/{appointment_id}/respond")
 def respond_appointment(
     appointment_id: str,
@@ -199,6 +243,7 @@ def respond_appointment(
         _who(doctor),
         appointment_id,
     )
+    _notify_parent(result, doctor, new_status, declined=not body.confirm)
     return result
 
 
@@ -214,4 +259,5 @@ def cancel_appointment(
         allowed_from=("pending", "confirmed"),
     )
     log.info("APPOINTMENT CANCELLED | by %s | id=%s", _who(doctor), appointment_id)
+    _notify_parent(result, doctor, "cancelled", declined=False)
     return result
